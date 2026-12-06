@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, ExternalLink, RefreshCw, Settings as SettingsIcon, Trash2, X } from "lucide-react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -84,6 +84,64 @@ function rowTime(iso: string): string {
   const today = rowDayKeyFmt.format(new Date());
   if (rowDayKeyFmt.format(d) === today) return rowTimeFmt.format(d);
   return `${rowDayFmt.format(d)} ${rowTimeFmt.format(d)}`;
+}
+
+// ---------- time-slot jump bar ----------
+// One slot per JST hour present in the pool. The pool spans at most
+// 24h, so a slot is keyed by JST date + hour (the same hour number can
+// occur on two dates at the edges of the window). Articles arrive
+// published-descending, so the first article met in a slot is that
+// hour's newest — the jump target.
+
+const rowHourPartsFmt = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo",
+  hour: "2-digit",
+  hourCycle: "h23",
+});
+
+function jstHour(d: Date): number {
+  for (const p of rowHourPartsFmt.formatToParts(d)) {
+    if (p.type === "hour") {
+      const n = parseInt(p.value, 10);
+      return Number.isFinite(n) ? n % 24 : 0;
+    }
+  }
+  return 0;
+}
+
+function slotKeyOf(iso: string): string {
+  const d = new Date(iso);
+  return `${rowDayKeyFmt.format(d)}#${jstHour(d)}`;
+}
+
+type TimeSlot = { key: string; label: string; articleId: number; count: number };
+
+function buildTimeSlots(articles: ArticleSummary[]): TimeSlot[] {
+  const todayKey = rowDayKeyFmt.format(new Date());
+  const slots: TimeSlot[] = [];
+  const byKey = new Map<string, TimeSlot>();
+  for (const a of articles) {
+    const key = slotKeyOf(a.publishedAt);
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.count += 1;
+      continue;
+    }
+    const d = new Date(a.publishedAt);
+    const hour = jstHour(d);
+    const label =
+      rowDayKeyFmt.format(d) === todayKey ? `${hour}時` : `${rowDayFmt.format(d)} ${hour}時`;
+    const slot: TimeSlot = { key, label, articleId: a.id, count: 1 };
+    byKey.set(key, slot);
+    slots.push(slot);
+  }
+  return slots;
+}
+
+function slotChipClass(active: boolean): string {
+  return `shrink-0 whitespace-nowrap border border-line px-3 py-1.5 text-[12.5px] ${
+    active ? "bg-inverse font-bold text-inverse-ink" : "bg-paper-raised"
+  }`;
 }
 
 // ---------- shared small components ----------
@@ -1076,6 +1134,11 @@ export function App() {
   const prevUpdatedRef = useRef<string | null>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const scrollSaveTickRef = useRef(false);
+  // Time-slot jump bar: article id -> slot key (for highlighting the
+  // hour currently at the top of the viewport) and the active slot.
+  const articleSlotRef = useRef<Map<number, string>>(new Map());
+  const activeSlotRef = useRef<string | null>(null);
+  const [activeSlotKey, setActiveSlotKey] = useState<string | null>(null);
   // Restore runs once per entry into the list view (initial mount, and
   // again after returning from Settings, whose view replaces the list
   // element). It must NOT re-run on every briefing refetch — polling /
@@ -1254,6 +1317,18 @@ export function App() {
       }
       localStorage.setItem(SCROLL_ANCHOR_KEY, JSON.stringify(anchor));
       localStorage.setItem("mn-scroll-top", String(el.scrollTop));
+      // Keep the time-slot bar's highlight on the hour of the article
+      // at the top of the viewport ("__top__" when at the very top).
+      const slotKey =
+        el.scrollTop <= 1
+          ? "__top__"
+          : anchor.articleId != null
+            ? (articleSlotRef.current.get(anchor.articleId) ?? null)
+            : null;
+      if (slotKey !== activeSlotRef.current) {
+        activeSlotRef.current = slotKey;
+        setActiveSlotKey(slotKey);
+      }
     } catch {
       /* storage unavailable */
     }
@@ -1313,6 +1388,43 @@ export function App() {
   // lost its position. If the anchor article has aged out of the 24h
   // pool, fall back to the saved scrollTop clamped to the list height.
   const briefingArticles = briefing.data?.articles;
+
+  // Time-slot jump bar data: hour buckets of the current pool, plus
+  // the id -> slot map used for the highlight. Rebuilt whenever the
+  // briefing changes; the bar itself renders only in the list view.
+  const timeSlots = useMemo(
+    () => (briefingArticles ? buildTimeSlots(briefingArticles) : []),
+    [briefingArticles],
+  );
+  useEffect(() => {
+    if (!briefingArticles) return;
+    const map = new Map<number, string>();
+    for (const a of briefingArticles) map.set(a.id, slotKeyOf(a.publishedAt));
+    articleSlotRef.current = map;
+  }, [briefingArticles]);
+
+  // Jump so the slot's newest article sits at the top of the viewport
+  // (same anchor math as the scroll restore). The resulting scroll
+  // event saves it as the reading position, like any manual scroll.
+  const jumpToSlot = useCallback((slot: TimeSlot) => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const target = el.querySelector<HTMLElement>(`[data-article-id="${slot.articleId}"]`);
+    if (!target) return;
+    const scrollerRect = el.getBoundingClientRect();
+    const rect = target.getBoundingClientRect();
+    el.scrollTop = Math.max(0, el.scrollTop + (rect.top - scrollerRect.top));
+    activeSlotRef.current = slot.key;
+    setActiveSlotKey(slot.key);
+  }, []);
+  const jumpToTop = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    el.scrollTop = 0;
+    activeSlotRef.current = "__top__";
+    setActiveSlotKey("__top__");
+  }, []);
+
   useEffect(() => {
     if (view.name !== "list" || showBoot) return;
     if (scrollRestoredRef.current || suppressScrollRestoreRef.current) return;
@@ -1471,6 +1583,35 @@ export function App() {
           <ArticleSheet articleId={openArticleId} onBack={() => setOpenArticleId(null)} />
         )}
       </div>
+
+      {view.name === "list" && openArticleId == null && !showBoot && timeSlots.length > 0 && (
+        <nav aria-label="時間帯ジャンプ" className="shrink-0 border-t border-line bg-paper pb-safe">
+          <div className="flex gap-1.5 overflow-x-auto px-3 py-2">
+            <button
+              type="button"
+              aria-label="最新の記事へ移動"
+              aria-pressed={activeSlotKey === "__top__"}
+              onClick={jumpToTop}
+              className={slotChipClass(activeSlotKey === "__top__")}
+            >
+              最新
+            </button>
+            {timeSlots.map((slot) => (
+              <button
+                key={slot.key}
+                type="button"
+                aria-label={`${slot.label}台の最新記事へ移動（${slot.count}件）`}
+                aria-pressed={activeSlotKey === slot.key}
+                onClick={() => jumpToSlot(slot)}
+                className={slotChipClass(activeSlotKey === slot.key)}
+              >
+                {slot.label}
+                <span className="ml-1 font-mono text-[10px] opacity-70">{slot.count}件</span>
+              </button>
+            ))}
+          </div>
+        </nav>
+      )}
     </div>
   );
 }
