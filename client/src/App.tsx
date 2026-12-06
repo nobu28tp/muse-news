@@ -1560,6 +1560,35 @@ export function App() {
         </div>
       </header>
 
+      {view.name === "list" && openArticleId == null && !showBoot && timeSlots.length > 0 && (
+        <nav aria-label="時間帯ジャンプ" className="shrink-0 border-b border-line bg-paper">
+          <div className="flex gap-1.5 overflow-x-auto px-3 py-2">
+            <button
+              type="button"
+              aria-label="最新の記事へ移動"
+              aria-pressed={activeSlotKey === "__top__"}
+              onClick={jumpToTop}
+              className={slotChipClass(activeSlotKey === "__top__")}
+            >
+              最新
+            </button>
+            {timeSlots.map((slot) => (
+              <button
+                key={slot.key}
+                type="button"
+                aria-label={`${slot.label}台の最新記事へ移動（${slot.count}件）`}
+                aria-pressed={activeSlotKey === slot.key}
+                onClick={() => jumpToSlot(slot)}
+                className={slotChipClass(activeSlotKey === slot.key)}
+              >
+                {slot.label}
+                <span className="ml-1 font-mono text-[10px] opacity-70">{slot.count}件</span>
+              </button>
+            ))}
+          </div>
+        </nav>
+      )}
+
       {notice && (
         <div
           role="status"
@@ -1609,34 +1638,6 @@ export function App() {
         )}
       </div>
 
-      {view.name === "list" && openArticleId == null && !showBoot && timeSlots.length > 0 && (
-        <nav aria-label="時間帯ジャンプ" className="shrink-0 border-t border-line bg-paper pb-safe">
-          <div className="flex gap-1.5 overflow-x-auto px-3 py-2">
-            <button
-              type="button"
-              aria-label="最新の記事へ移動"
-              aria-pressed={activeSlotKey === "__top__"}
-              onClick={jumpToTop}
-              className={slotChipClass(activeSlotKey === "__top__")}
-            >
-              最新
-            </button>
-            {timeSlots.map((slot) => (
-              <button
-                key={slot.key}
-                type="button"
-                aria-label={`${slot.label}台の最新記事へ移動（${slot.count}件）`}
-                aria-pressed={activeSlotKey === slot.key}
-                onClick={() => jumpToSlot(slot)}
-                className={slotChipClass(activeSlotKey === slot.key)}
-              >
-                {slot.label}
-                <span className="ml-1 font-mono text-[10px] opacity-70">{slot.count}件</span>
-              </button>
-            ))}
-          </div>
-        </nav>
-      )}
     </div>
   );
 }
