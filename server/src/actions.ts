@@ -59,7 +59,41 @@ const VALID_INTERVALS = [1, 2, 3, 4, 6, 8, 12, 24];
 // Lifehacker Japan. When the stored version is older, one refresh pass
 // re-queues every lead-only article the old extractor already gave up
 // on, so the fixed extractor gets its chance at them.
-const EXTRACTOR_VERSION = 2;
+// v3 (2026-12-06): bare-text segment extraction for containers whose
+// prose is not wrapped in <p> elements (Modelpress stored only its
+// lead paragraph as the "full" body), plus ad/promo container
+// stripping (Mediagene Amazon affiliate embeds, GIGAZINE donation
+// appeals) and a link-ratio drop for link-list blocks. Articles the
+// old extractor already stored as full/partial are handled by the
+// one-time body cleanup below (meta body_cleanup_version), because
+// the lead-only re-queue never sees them.
+const EXTRACTOR_VERSION = 3;
+
+// A stored body the pre-v3 extractor produced that should be fetched
+// again once: lead-only bodies stored as "full" (Modelpress pages
+// yielded exactly one paragraph — the lead — because their prose is
+// bare text, not <p> elements), implausibly thin bodies, and bodies
+// with promotional blocks baked in (affiliate price rankings,
+// donation appeals, related-article link lists that survived as
+// paragraphs).
+function bodyNeedsCleanup(r: ArticleRow): boolean {
+  if (!r.body) return false;
+  try {
+    const parsed = JSON.parse(r.body) as { paragraphs?: string[] };
+    const ps = parsed.paragraphs ?? [];
+    const chars = ps.reduce((a, p) => a + p.length, 0);
+    if (chars < 200 || (ps.length <= 1 && chars < 400)) return true;
+    return ps.some(
+      (p) =>
+        p.includes("ご寄付") ||
+        p.includes("サーバー代として") ||
+        p.startsWith("・関連記事") ||
+        /^\d+\s*[.．]\s*¥/.test(p),
+    );
+  } catch {
+    return false;
+  }
+}
 
 // ---------- meta helpers ----------
 
@@ -718,14 +752,39 @@ async function runRefresh(ctx: Ctx, args: RefreshArgs): Promise<{ started: boole
     };
     const extractorVersion = parseInt((await getMeta(db, "extractor_version")) ?? "1", 10) || 1;
     const extractorStale = extractorVersion < EXTRACTOR_VERSION;
+    // One-time cleanup of bodies stored by the pre-v3 extractor
+    // (Modelpress lead-only bodies, affiliate/donation blocks baked
+    // into stored paragraphs). Suspects join the queue regardless of
+    // bodyStatus; the version is only marked done once every suspect
+    // actually got a queue slot, so a cap-truncated pass resumes on
+    // the next run instead of stranding the rest.
+    const cleanupStale =
+      (parseInt((await getMeta(db, "body_cleanup_version")) ?? "0", 10) || 0) < 1;
+    const suspectIds = new Set<number>();
+    if (cleanupStale) {
+      for (const r of allRows) {
+        if (!r.isGoogleNews && r.bodyStatus !== "lead" && bodyNeedsCleanup(r)) {
+          suspectIds.add(r.id);
+        }
+      }
+    }
     const needsBody = allRows.filter(
       (r) =>
         !r.isGoogleNews &&
-        r.bodyStatus === "lead" &&
-        (r.bodyTriedAt == null || extractorStale || now - r.bodyTriedAt >= 12 * HOUR_MS),
+        (suspectIds.has(r.id) ||
+          (r.bodyStatus === "lead" &&
+            (r.bodyTriedAt == null || extractorStale || now - r.bodyTriedAt >= 12 * HOUR_MS))),
     );
     needsBody.sort((a, b) => {
-      // Empty-lead articles first: a successful body fetch fills their
+      // Cleanup suspects first: their stored bodies are actively
+      // wrong (lead only, or ad-laced), which the reader sees every
+      // time they open one of those articles — and there is a bounded
+      // one-time set of them, so they must not be crowded out of the
+      // per-run caps by the steady stream of lead-only articles.
+      const as2 = suspectIds.has(a.id) ? 0 : 1;
+      const bs2 = suspectIds.has(b.id) ? 0 : 1;
+      if (as2 !== bs2) return as2 - bs2;
+      // Empty-lead articles next: a successful body fetch fills their
       // lead from the article page, which is what makes them visible in
       // the category tabs at all (headline-only feeds like Yahoo topics
       // and Mainichi ship no lead).
@@ -767,6 +826,9 @@ async function runRefresh(ctx: Ctx, args: RefreshArgs): Promise<{ started: boole
     }
     runStats.bodiesFetched = bodiesFetched;
     if (extractorStale) await setMeta(db, "extractor_version", String(EXTRACTOR_VERSION));
+    if (cleanupStale && [...suspectIds].every((id) => queue.some((r) => r.id === id))) {
+      await setMeta(db, "body_cleanup_version", "1");
+    }
     await pushLog(`タブ充足 完了（不足タブ ${deficient.size}件を優先）`);
     await pushLog(`本文先行取得 完了（${bodiesFetched}件取得／対象 ${queue.length}件）`);
 

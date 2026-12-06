@@ -586,6 +586,20 @@ paywall: boolean;
 
 const PAYWALL_RE = /この記事は有料|有料会員限定|会員限定記事|有料記事です|続きを読むには.*会員|paywall|subscribe to read/i;
 
+// Share of a block's text that sits inside <a> elements. A block whose
+// text is (almost) all link text is a link list — related-article
+// cards, photo-link cards, ranking widgets — not prose. GIGAZINE's
+// mid-article ・関連記事 block is exactly this shape (a <p> of bold
+// links, so the single-link check below does not catch it).
+function linkTextRatio(inner: string, ptext: string): number {
+if (!inner.includes("<a")) return 0;
+let linkChars = 0;
+const aRe = /<a(?:\s[^>]*)?>([\s\S]*?)<\/a>/gi;
+let am: RegExpExecArray | null;
+while ((am = aRe.exec(inner))!== null) linkChars += stripTags(am[1]?? "").length;
+return ptext.length? linkChars / ptext.length: 0;
+}
+
 function collectParagraphs(text: string): string[] {
 const paragraphs: string[] = [];
 const seen = new Set<string>();
@@ -599,12 +613,61 @@ if (/^(関連|おすすめ|あわせて読みたい|シェア|広告|PR[:：]|Co
 // A block that is nothing but one link is a card / navigation item
 // (related-article lists etc.), not body text.
 if (ptext.length < 120 && /^<a(?:\s[^>]*)?>[\s\S]*<\/a>$/i.test(inner.trim())) continue;
+// Link-dominated blocks are link lists, not prose (see linkTextRatio).
+if (linkTextRatio(inner, ptext) >= 0.75) continue;
 if (seen.has(ptext)) continue;
 seen.add(ptext);
 paragraphs.push(ptext.slice(0, 2000));
 if (paragraphs.length >= 60) break;
 }
 return paragraphs;
+}
+
+// Bare-text extraction for body containers whose prose is NOT wrapped
+// in <p> elements. Modelpress (mdpr.jp) is the case that forced this:
+// its pg-articleDetail__body holds the full article as bare text nodes
+// separated by <br>, interleaved with <h2> headings, figures and ad
+// divs — element-based collection found only the separate lead <p>
+// (1 paragraph, 118 chars, verified live 2026-12-06), so Modelpress
+// articles were stored "full" with just the lead as their body.
+// The region is linearized at <br> and block boundaries; each resulting
+// line goes through the same length / link-ratio / card-prefix filters
+// as element paragraphs (link spans are marked with \u0001/\u0002
+// before tag stripping so the ratio survives).
+export function collectTextSegments(regionHtml: string): string[] {
+const marked = regionHtml
+.replace(/<a(?:\s[^>]*)?>/gi, "\u0001")
+.replace(/<\/a>/gi, "\u0002")
+.replace(/<br\s*\/?>/gi, "\n")
+.replace(/<(h1|h2|h3|h4)(?:\s[^>]*)?>/gi, "\n")
+.replace(/<\/(p|div|section|article|main|h1|h2|h3|h4|li|ul|ol|figure|figcaption|blockquote|tr|table)>/gi, "\n");
+const text = decodeEntities(marked.replace(/<[^>]*>/g, ""));
+const segments: string[] = [];
+const seen = new Set<string>();
+for (const rawLine of text.split("\n")) {
+let linkChars = 0;
+let plain = "";
+let inLink = false;
+for (const ch of rawLine) {
+if (ch === "\u0001") { inLink = true; continue; }
+if (ch === "\u0002") { inLink = false; continue; }
+plain += ch;
+if (inLink) linkChars++;
+}
+const line = plain.replace(/\s+/g, " ").trim();
+if (line.length < 30) continue;
+if (plain.length && linkChars / plain.length >= 0.75) continue;
+if (/^(関連|おすすめ|あわせて読みたい|シェア|広告|PR[:：]|Copyright|©|【写真】)/.test(line)) continue;
+if (seen.has(line)) continue;
+seen.add(line);
+segments.push(line.slice(0, 2000));
+if (segments.length >= 60) break;
+}
+return segments;
+}
+
+function segmentChars(text: string): number {
+return collectTextSegments(text).reduce((a, p) => a + p.length, 0);
 }
 
 function paragraphChars(text: string): number {
@@ -629,8 +692,42 @@ depth++;
 return null;
 }
 
+// Class/id vocabulary that marks an element as an advertisement or a
+// promotional widget rather than article content. These blocks sit
+// INSIDE the body container, so region picking cannot avoid them; they
+// are cut out before extraction. Verified live 2026-12-06:
+// - Mediagene "loom" platform (Gizmodo / Lifehacker): an
+//   "article-amazon-product" affiliate embed with a PR badge, inserted
+//   mid-article — its <li> price-ranking items (unrelated products:
+//   1Password, NordVPN, …) were collected as body paragraphs. The same
+//   platform's ad slots use "adDisplay" / "bodyAd" / "*AdContainer"
+//   classes, and Modelpress uses "c-adDisplay" divs inside its body.
+// - GIGAZINE: donation appeals in #donate_large / #donate_footer /
+//   #sponsors-comment-wrapper surrounded the real body text.
+const AD_CONTAINER_RE = /(amazon[-_]?product|ad[-_]?display|bodyad|ad[-_]?container|adcontainer|gpt[-_]?ad|adsense|advert|donat|[-_]ad[-_]|[-_]ads[-_]|\bad[-_]|sponsor)/i;
+
+function stripAdContainers(work: string): string {
+const tagRe = /<(div|section|aside|ul|figure)(?:\s[^>]*)?>/gi;
+let out = work;
+let guard = 0;
+let m: RegExpExecArray | null;
+while ((m = tagRe.exec(out))!== null && guard < 60) {
+if (!AD_CONTAINER_RE.test(m[0])) continue;
+const region = balancedRegion(out, m.index, (m[1]?? "").toLowerCase());
+if (!region) continue;
+out = out.slice(0, m.index) + " " + out.slice(m.index + region.length);
+tagRe.lastIndex = m.index;
+guard++;
+}
+return out;
+}
+
 // Class/id vocabulary that marks an element as the article-body container.
-const BODY_CONTAINER_RE = /(article[-_ ]?body|post[-_ ]?content|postcontent|entry[-_ ]?content|post[-_ ]?body|story[-_ ]?body|content[-_ ]?body|article[-_ ]?content|text[-_ ]?body)/i;
+// The [\w-]*__body alternative covers BEM-style containers such as
+// Modelpress's pg-articleDetail__body; candidates still compete on
+// text yield below, so a small widget __body cannot win over the real
+// body container.
+const BODY_CONTAINER_RE = /(article[-_ ]?body|post[-_ ]?content|postcontent|entry[-_ ]?content|post[-_ ]?body|story[-_ ]?body|content[-_ ]?body|article[-_ ]?content|text[-_ ]?body|[\w-]*__body)/i;
 
 // Choose the region of the page the body text is extracted from.
 // The previous implementation took the FIRST <article>...</article>
@@ -646,8 +743,9 @@ const BODY_CONTAINER_RE = /(article[-_ ]?body|post[-_ ]?content|postcontent|entr
 // cleaned document is used.
 function pickBodyRegion(work: string): string {
 const wholeChars = paragraphChars(work);
-const named: { region: string; chars: number }[] = [];
-const structural: { region: string; chars: number }[] = [];
+type Candidate = { region: string; chars: number; textYield: number };
+const named: Candidate[] = [];
+const structural: Candidate[] = [];
 const tagRe = /<(div|section|main|article)(?:\s[^>]*)?>/gi;
 let tm: RegExpExecArray | null;
 let scanned = 0;
@@ -658,20 +756,31 @@ if (tag !== "article" && tag !== "main" && !isNamed) continue;
 scanned++;
 const region = balancedRegion(work, tm.index, tag);
 if (!region) continue;
-const entry = { region, chars: paragraphChars(region) };
+// textYield counts bare-text segments as well as element paragraphs:
+// a container like Modelpress's pg-articleDetail__body holds its
+// prose as bare text (no <p>), so element yield alone (~0) would
+// never let it win. Structural candidates keep the element-only
+// score for the share test below, where bare text from link lists
+// outside <main> would otherwise inflate the page total.
+const elChars = paragraphChars(region);
+const entry: Candidate = {
+region,
+chars: elChars,
+textYield: elChars >= 2000 ? elChars : Math.max(elChars, segmentChars(region)),
+};
 if (isNamed) named.push(entry);
 else structural.push(entry);
 }
-const largest = (list: { region: string; chars: number }[]) =>
-list.reduce<{ region: string; chars: number } | null>((acc, c) => (!acc || c.chars > acc.chars ? c : acc), null);
+const largest = (list: Candidate[], by: (c: Candidate) => number) =>
+list.reduce<Candidate | null>((acc, c) => (!acc || by(c) > by(acc) ? c : acc), null);
 // A container the site itself labels as the article body is the
 // strongest signal: trust it once it holds a real body's worth of
 // text, even when the rest of the page (related lists, rankings)
 // outweighs it — that was the case on Lifehacker article pages,
 // where the named container holds ~40% of the page's paragraph text.
-const bestNamed = largest(named);
-if (bestNamed && bestNamed.chars >= 200) return bestNamed.region;
-const bestStructural = largest(structural);
+const bestNamed = largest(named, (c) => c.textYield);
+if (bestNamed && bestNamed.textYield >= 200) return bestNamed.region;
+const bestStructural = largest(structural, (c) => c.chars);
 if (bestStructural && bestStructural.chars >= 200 && bestStructural.chars >= wholeChars * 0.5) {
 return bestStructural.region;
 }
@@ -685,6 +794,9 @@ let im: RegExpExecArray | null;
 while ((im = imgRe.exec(text))!== null) {
 const src = decodeEntities(im[1]?? "");
 if (/\b(logo|icon|banner|ad[sx]?\b|pixel|spacer|btn|button)\b/i.test(src)) continue;
+// Modelpress overlays every body photo with a transparent
+// "img_protect" placeholder <img> before the real one.
+if (/img_protect/i.test(src)) continue;
 try {
 imageUrls.push(new URL(src, baseUrl).toString());
 } catch {
@@ -704,7 +816,7 @@ const ogDescription = html.match(/<meta[^>]+property="og:description"[^>]+conten
 ?? null;
 const paywall = PAYWALL_RE.test(html);
 
-const work = html
+const cleaned = html
 .replace(/<script[\s\S]*?<\/script>/gi, " ")
 .replace(/<style[\s\S]*?<\/style>/gi, " ")
 .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
@@ -712,10 +824,27 @@ const work = html
 .replace(/<header[\s\S]*?<\/header>/gi, " ")
 .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
 .replace(/<aside[\s\S]*?<\/aside>/gi, " ")
-.replace(/<form[\s\S]*?<\/form>/gi, " ");
+.replace(/<form[\s\S]*?<\/form>/gi, " ")
+.replace(/<!--[\s\S]*?-->/g, " ");
+// Ad / promo widgets embedded inside the body container (affiliate
+// product embeds, ad slots, donation appeals) are cut out before
+// region picking so they can neither leak into the paragraphs nor
+// inflate a region's score.
+const work = stripAdContainers(cleaned);
 
 const region = pickBodyRegion(work);
-const paragraphs = collectParagraphs(region);
+let paragraphs = collectParagraphs(region);
+// When element collection finds almost nothing, the container's prose
+// is bare text rather than <p> elements (Modelpress): fall back to
+// the segment collector, which splits the region at <br> and block
+// boundaries. Sites with real <p> bodies never reach this branch, so
+// their extraction is unchanged.
+const elChars = paragraphs.reduce((a, p) => a + p.length, 0);
+if (elChars < 200) {
+const segments = collectTextSegments(region);
+const segChars = segments.reduce((a, p) => a + p.length, 0);
+if (segChars > elChars) paragraphs = segments;
+}
 let imageUrls = collectImageUrls(region, baseUrl);
 if (imageUrls.length === 0 && region !== work) imageUrls = collectImageUrls(work, baseUrl);
 
