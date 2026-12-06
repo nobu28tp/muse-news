@@ -358,7 +358,7 @@ function ArticleSheet({
 
             {data.heroImageUrl && (
               <figure className="mt-4">
-                <img src={data.heroImageUrl} alt="" className="w-full rounded-[2px] object-cover" />
+                <img src={data.heroImageUrl} alt="" className="max-h-[300px] w-full rounded-[2px] object-cover" />
                 <figcaption className="mt-1 text-right text-[10px] text-mute">{data.source}</figcaption>
               </figure>
             )}
@@ -379,7 +379,18 @@ function ArticleSheet({
                       {i === 1 &&
                         data.images.map((img, j) => (
                           <figure key={j} className="mb-4">
-                            <img src={img.url} alt="" className="w-full rounded-[2px] object-cover" loading="lazy" />
+                            {/* Body images keep their natural size, capped by
+                                the column width and a max height: a small
+                                thumbnail must not be stretched across the
+                                whole column (Lifehacker promo thumbs were
+                                rendered huge), and a tall photo must not
+                                dominate the article. */}
+                            <img
+                              src={img.url}
+                              alt=""
+                              className="mx-auto block h-auto max-h-[360px] w-auto max-w-full rounded-[2px] object-contain"
+                              loading="lazy"
+                            />
                             <figcaption className="mt-1 text-right text-[10px] text-mute">{img.credit}</figcaption>
                           </figure>
                         ))}
@@ -388,7 +399,12 @@ function ArticleSheet({
                   {data.paragraphs.length <= 2 &&
                     data.images.map((img, j) => (
                       <figure key={j} className="mb-4">
-                        <img src={img.url} alt="" className="w-full rounded-[2px] object-cover" loading="lazy" />
+                        <img
+                          src={img.url}
+                          alt=""
+                          className="mx-auto block h-auto max-h-[360px] w-auto max-w-full rounded-[2px] object-contain"
+                          loading="lazy"
+                        />
                         <figcaption className="mt-1 text-right text-[10px] text-mute">{img.credit}</figcaption>
                       </figure>
                     ))}

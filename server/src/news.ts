@@ -704,7 +704,18 @@ return null;
 //   classes, and Modelpress uses "c-adDisplay" divs inside its body.
 // - GIGAZINE: donation appeals in #donate_large / #donate_footer /
 //   #sponsors-comment-wrapper surrounded the real body text.
-const AD_CONTAINER_RE = /(amazon[-_]?product|ad[-_]?display|bodyad|ad[-_]?container|adcontainer|gpt[-_]?ad|adsense|advert|donat|[-_]ad[-_]|[-_]ads[-_]|\bad[-_]|sponsor)/i;
+// - Mediagene "loom" platform (Lifehacker / Gizmodo), v4 additions
+//   (verified live 2026-12-06): the "article_pArticle_Premium" blocks
+//   are あわせて読みたい promo cards for OTHER articles, inserted at
+//   the end of (and inside) the body container. Their titles are
+//   <p> elements wrapped in an <a> (the link is OUTSIDE the <p>), so
+//   the link-ratio filter in collectParagraphs cannot see them, and
+//   their 240x180 thumbnails were collected as body images and then
+//   stretched to full column width by the reader. "araklet" is the
+//   Amazon affiliate embed (aside form is already removed with all
+//   <aside> elements; this covers the div form), and "logly" /
+//   "mbskin" are the Logly lift-ad placeholders embedded in the body.
+const AD_CONTAINER_RE = /(amazon[-_]?product|ad[-_]?display|bodyad|ad[-_]?container|adcontainer|gpt[-_]?ad|adsense|advert|donat|[-_]ad[-_]|[-_]ads[-_]|\bad[-_]|sponsor|premium|araklet|logly|mbskin)/i;
 
 function stripAdContainers(work: string): string {
 const tagRe = /<(div|section|aside|ul|figure)(?:\s[^>]*)?>/gi;
@@ -741,7 +752,7 @@ const BODY_CONTAINER_RE = /(article[-_ ]?body|post[-_ ]?content|postcontent|entr
 // scored by its paragraph yield, and the best one wins when it holds a
 // substantial share of the page's paragraph text; otherwise the whole
 // cleaned document is used.
-function pickBodyRegion(work: string): string {
+function pickBodyRegion(work: string): { region: string; named: boolean } {
 const wholeChars = paragraphChars(work);
 type Candidate = { region: string; chars: number; textYield: number };
 const named: Candidate[] = [];
@@ -779,12 +790,12 @@ list.reduce<Candidate | null>((acc, c) => (!acc || by(c) > by(acc) ? c : acc), n
 // outweighs it — that was the case on Lifehacker article pages,
 // where the named container holds ~40% of the page's paragraph text.
 const bestNamed = largest(named, (c) => c.textYield);
-if (bestNamed && bestNamed.textYield >= 200) return bestNamed.region;
+if (bestNamed && bestNamed.textYield >= 200) return { region: bestNamed.region, named: true };
 const bestStructural = largest(structural, (c) => c.chars);
 if (bestStructural && bestStructural.chars >= 200 && bestStructural.chars >= wholeChars * 0.5) {
-return bestStructural.region;
+return { region: bestStructural.region, named: false };
 }
-return work;
+return { region: work, named: false };
 }
 
 function collectImageUrls(text: string, baseUrl: string): string[] {
@@ -797,6 +808,18 @@ if (/\b(logo|icon|banner|ad[sx]?\b|pixel|spacer|btn|button)\b/i.test(src)) conti
 // Modelpress overlays every body photo with a transparent
 // "img_protect" placeholder <img> before the real one.
 if (/img_protect/i.test(src)) continue;
+// Cropped list thumbnails (an explicit small width AND height in the
+// URL query — the loom CDN's w=240&h=180 / w=180&h=120 / w=135&h=135
+// card images) are not body photos; collecting one made the reader
+// stretch a 240px thumbnail across the whole column.
+try {
+const u = new URL(src);
+const w = Number(u.searchParams.get("w"));
+const h = Number(u.searchParams.get("h"));
+if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && w <= 260 && h > 0) continue;
+} catch {
+/* keep unparsable srcs */
+}
 try {
 imageUrls.push(new URL(src, baseUrl).toString());
 } catch {
@@ -832,7 +855,8 @@ const cleaned = html
 // inflate a region's score.
 const work = stripAdContainers(cleaned);
 
-const region = pickBodyRegion(work);
+const picked = pickBodyRegion(work);
+const region = picked.region;
 let paragraphs = collectParagraphs(region);
 // When element collection finds almost nothing, the container's prose
 // is bare text rather than <p> elements (Modelpress): fall back to
@@ -846,7 +870,13 @@ const segChars = segments.reduce((a, p) => a + p.length, 0);
 if (segChars > elChars) paragraphs = segments;
 }
 let imageUrls = collectImageUrls(region, baseUrl);
-if (imageUrls.length === 0 && region !== work) imageUrls = collectImageUrls(work, baseUrl);
+// The whole-document image fallback only applies when no named body
+// container won: a site-declared body container is authoritative, and
+// scavenging the full page on Mediagene articles collected the
+// recommend/ranking card thumbnails that sit outside the body.
+if (imageUrls.length === 0 && region !== work && !picked.named) {
+imageUrls = collectImageUrls(work, baseUrl);
+}
 
 return {
 paragraphs,
@@ -860,4 +890,44 @@ paywall,
 // HTML embedded in a feed (e.g. Gizmodo Atom content) -> plain paragraphs.
 export function htmlToParagraphs(html: string): string[] {
 return collectParagraphs(html);
+}
+
+// Continuation pages of a multi-page article (WordPress `<!--nextpage-->`
+// posts). ガジェット通信 (getnews.jp, WordPress) splits long articles
+// across numbered URLs — the sampled photo report runs to
+// https://getnews.jp/archives/3756098/9 — and the first page alone
+// ends mid-article with a "2ページ目以降も…" notice, which is exactly
+// the truncation the user reported (verified live 2026-12-06). The
+// page bar WordPress renders uses class "post-page-numbers" anchors
+// whose hrefs are the article URL plus "/<n>"; attachment URLs under
+// the same prefix end in a slug, not a bare number, so they are not
+// followed. Returns the continuation URLs in page order (at most 9,
+// i.e. pages 2..10).
+export function findContinuationUrls(html: string, baseUrl: string): string[] {
+const base = baseUrl.replace(/\/+$/, "");
+const byPage = new Map<number, string>();
+const aRe = /<a(?:\s[^>]*)?>/gi;
+let m: RegExpExecArray | null;
+while ((m = aRe.exec(html)) !== null) {
+const tag = m[0];
+const isPageLink = /post-page-numbers/.test(tag) || /rel\s*=\s*["']next["']/i.test(tag);
+if (!isPageLink) continue;
+const href = tag.match(/href="([^"]+)"/i)?.[1];
+if (!href) continue;
+let resolved: string;
+try {
+resolved = new URL(decodeEntities(href), baseUrl).toString().replace(/\/+$/, "");
+} catch {
+continue;
+}
+if (!resolved.startsWith(`${base}/`)) continue;
+const rest = resolved.slice(base.length + 1);
+if (!/^\d+$/.test(rest)) continue;
+const n = parseInt(rest, 10);
+if (n >= 2 && !byPage.has(n)) byPage.set(n, resolved);
+}
+return [...byPage.entries()]
+.sort((a, b) => a[0] - b[0])
+.slice(0, 9)
+.map(([, u]) => u);
 }

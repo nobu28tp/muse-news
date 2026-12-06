@@ -17,6 +17,7 @@ discoverFeedUrls,
 extractBody,
 fetchBytes,
 fetchText,
+findContinuationUrls,
 fmtFull,
 fmtHMS,
 gramSimilarity,
@@ -67,17 +68,27 @@ const VALID_INTERVALS = [1, 2, 3, 4, 6, 8, 12, 24];
 // old extractor already stored as full/partial are handled by the
 // one-time body cleanup below (meta body_cleanup_version), because
 // the lead-only re-queue never sees them.
-const EXTRACTOR_VERSION = 3;
+// v4 (2026-12-06): Mediagene "Premium" promo cards (Lifehacker /
+// Gizmodo あわせて読みたい blocks whose link-wrapped titles and
+// 240x180 thumbnails leaked into stored bodies), araklet / Logly ad
+// containers, small-thumbnail image exclusion, and multi-page article
+// merging (WordPress nextpage posts — ガジェット通信 splits long
+// articles across /2../9 and only page 1 was ever fetched, so those
+// bodies ended mid-article).
+const EXTRACTOR_VERSION = 4;
 
-// A stored body the pre-v3 extractor produced that should be fetched
+// A stored body the pre-v4 extractor produced that should be fetched
 // again once: lead-only bodies stored as "full" (Modelpress pages
 // yielded exactly one paragraph — the lead — because their prose is
-// bare text, not <p> elements), implausibly thin bodies, and bodies
-// with promotional blocks baked in (affiliate price rankings,
-// donation appeals, related-article link lists that survived as
-// paragraphs).
+// bare text, not <p> elements), implausibly thin bodies, bodies with
+// promotional blocks baked in (affiliate price rankings, donation
+// appeals, related-article link lists that survived as paragraphs,
+// Mediagene Premium card titles ending in " | <brand>"), and every
+// ガジェット通信 body (multi-page articles were stored page-1-only
+// before v4; a re-fetch under v4 merges the continuation pages).
 function bodyNeedsCleanup(r: ArticleRow): boolean {
   if (!r.body) return false;
+  if (r.feedId === "getnews") return true;
   try {
     const parsed = JSON.parse(r.body) as { paragraphs?: string[] };
     const ps = parsed.paragraphs ?? [];
@@ -88,7 +99,8 @@ function bodyNeedsCleanup(r: ArticleRow): boolean {
         p.includes("ご寄付") ||
         p.includes("サーバー代として") ||
         p.startsWith("・関連記事") ||
-        /^\d+\s*[.．]\s*¥/.test(p),
+        /^\d+\s*[.．]\s*¥/.test(p) ||
+        / \| [^|]{2,30}$/.test(p),
     );
   } catch {
     return false;
@@ -249,7 +261,46 @@ async function fetchAndStoreBody(ctx: Ctx, db: DB, row: ArticleRow): Promise<Bod
   if (row.isGoogleNews) return { fetched: false, status: row.bodyStatus };
   try {
     const html = await fetchText(row.url, 12000);
-    const ex = extractBody(html, row.url);
+    let ex = extractBody(html, row.url);
+    // Multi-page articles (WordPress nextpage posts, e.g. ガジェット
+    // 通信): page 1 alone ends mid-article, so fetch the numbered
+    // continuation pages and merge their paragraphs/images in order.
+    // A failed continuation page is tolerated — the merged body is
+    // still longer than page 1 alone.
+    if (ex.paragraphs.length > 0) {
+      const continuations = findContinuationUrls(html, row.url);
+      if (continuations.length > 0) {
+        const pages = await Promise.allSettled(continuations.map((u) => fetchText(u, 10000)));
+        const seenP = new Set(ex.paragraphs);
+        const seenI = new Set(ex.imageUrls);
+        const paragraphs = [...ex.paragraphs];
+        const imageUrls = [...ex.imageUrls];
+        let paywall = ex.paywall;
+        for (const [i, page] of pages.entries()) {
+          if (page.status !== "fulfilled") continue;
+          const exPage = extractBody(page.value, continuations[i] ?? row.url);
+          for (const p of exPage.paragraphs) {
+            if (seenP.has(p)) continue;
+            seenP.add(p);
+            paragraphs.push(p);
+          }
+          for (const u of exPage.imageUrls) {
+            if (seenI.has(u)) continue;
+            seenI.add(u);
+            if (imageUrls.length < 8) imageUrls.push(u);
+          }
+          paywall = paywall || exPage.paywall;
+        }
+        // Page 1 of a multi-page post carries a "続きはNページ目以降"
+        // notice paragraph that is meaningless once the rest is merged.
+        ex = {
+          ...ex,
+          paragraphs: paragraphs.filter((p) => !p.includes("ページ目以降")).slice(0, 120),
+          imageUrls,
+          paywall,
+        };
+      }
+    }
     const totalChars = ex.paragraphs.reduce((a, p) => a + p.length, 0);
     if (ex.paragraphs.length === 0) {
       // No body extracted: at least fill the lead from og:description.
@@ -752,14 +803,16 @@ async function runRefresh(ctx: Ctx, args: RefreshArgs): Promise<{ started: boole
     };
     const extractorVersion = parseInt((await getMeta(db, "extractor_version")) ?? "1", 10) || 1;
     const extractorStale = extractorVersion < EXTRACTOR_VERSION;
-    // One-time cleanup of bodies stored by the pre-v3 extractor
-    // (Modelpress lead-only bodies, affiliate/donation blocks baked
-    // into stored paragraphs). Suspects join the queue regardless of
+    // One-time cleanup of bodies stored by older extractors
+    // (v1: Modelpress lead-only bodies, affiliate/donation blocks
+    // baked into stored paragraphs; v2: Mediagene Premium card
+    // titles/thumbnails in Lifehacker/Gizmodo bodies and page-1-only
+    // ガジェット通信 bodies). Suspects join the queue regardless of
     // bodyStatus; the version is only marked done once every suspect
     // actually got a queue slot, so a cap-truncated pass resumes on
     // the next run instead of stranding the rest.
     const cleanupStale =
-      (parseInt((await getMeta(db, "body_cleanup_version")) ?? "0", 10) || 0) < 1;
+      (parseInt((await getMeta(db, "body_cleanup_version")) ?? "0", 10) || 0) < 2;
     const suspectIds = new Set<number>();
     if (cleanupStale) {
       for (const r of allRows) {
@@ -827,7 +880,7 @@ async function runRefresh(ctx: Ctx, args: RefreshArgs): Promise<{ started: boole
     runStats.bodiesFetched = bodiesFetched;
     if (extractorStale) await setMeta(db, "extractor_version", String(EXTRACTOR_VERSION));
     if (cleanupStale && [...suspectIds].every((id) => queue.some((r) => r.id === id))) {
-      await setMeta(db, "body_cleanup_version", "1");
+      await setMeta(db, "body_cleanup_version", "2");
     }
     await pushLog(`タブ充足 完了（不足タブ ${deficient.size}件を優先）`);
     await pushLog(`本文先行取得 完了（${bodiesFetched}件取得／対象 ${queue.length}件）`);
@@ -1234,7 +1287,7 @@ export const Actions = {
 
   fetchStoryBody: defineAction({
     description:
-      "On-demand body fetch for an opened article whose body is still lead-only. Retries are allowed 30 seconds after the previous attempt, so an article the prefetch could not extract is retried when the reader opens it. Returns the updated story.",
+      "On-demand body fetch for an opened article whose body is still lead-only or was stored by an older extractor (multi-page articles fetched page-1-only, promo blocks baked in). Retries are allowed 30 seconds after the previous attempt, so an article the prefetch could not extract is retried when the reader opens it. Returns the updated story.",
     request: z.object({ articleId: z.number().int().positive() }),
     response: storyResponse.nullable(),
     async handler(ctx, args) {
@@ -1243,7 +1296,10 @@ export const Actions = {
       const row = rows[0];
       if (!row) return null;
       const now = Date.now();
-      if (row.bodyStatus === "lead" && (row.bodyTriedAt == null || now - row.bodyTriedAt >= 30_000)) {
+      if (
+        (row.bodyStatus === "lead" || bodyNeedsCleanup(row)) &&
+        (row.bodyTriedAt == null || now - row.bodyTriedAt >= 30_000)
+      ) {
         await fetchAndStoreBody(ctx, db, row);
         const updated = await db.select().from(schema.articles).where(eq(schema.articles.id, args.articleId)).limit(1);
         if (updated[0]) return buildStory(ctx, updated[0]);
