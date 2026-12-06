@@ -1,0 +1,17 @@
+{
+  "description": "A mobile-first Japanese news reader app that collects articles from public RSS feeds and presents them in category tabs with full article text.",
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [
+    {
+      "id": "muse-news-hourly-refresh",
+      "action": "refreshNews",
+      "args": { "scheduled": true },
+      "schedule": "interval@1h",
+      "purpose": "Hourly scheduled news collection; the action's interval gate decides whether to actually collect."
+    }
+  ],
+  "name": "Muse News",
+  "platformVersion": 31,
+  "runtime": "typescript",
+  "slug": "muse-news"
+}
