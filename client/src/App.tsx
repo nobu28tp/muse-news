@@ -1066,10 +1066,12 @@ export function App() {
   // auto-redisplay updates the list in place and the live scroll
   // position already reflects where the user is.
   const scrollRestoredRef = useRef(false);
-  // Set when a manual refresh starts: the existing behavior for a
-  // manual refresh is to land at the top once new articles arrive, so
-  // restore stays suppressed for that cycle and the saved position is
-  // cleared on success instead of being re-applied.
+  // Set when a manual refresh starts: pressing 更新 returns the
+  // scroll start position to the newest article immediately — the
+  // button handler clears the saved position and scrolls to the top
+  // at press time, restore stays suppressed for that cycle, and the
+  // watch-conclusion success path re-applies scrollTop = 0 when the
+  // new articles land.
   const suppressScrollRestoreRef = useRef(false);
 
   const status = useQuery({
@@ -1353,6 +1355,23 @@ export function App() {
                 disabled={collecting}
                 onClick={() => {
                   retriesRef.current = 0;
+                  // Pressing 更新 returns the scroll start position to
+                  // the newest article immediately (user request,
+                  // 2026-12-06): do not wait for the collection to
+                  // finish. Clear the saved reading position and jump
+                  // to the top now, so leaving the space mid-refresh
+                  // cannot restore the old position on the next open.
+                  // The watch-conclusion success path still re-applies
+                  // scrollTop = 0 when the new articles land.
+                  try {
+                    localStorage.removeItem(SCROLL_ANCHOR_KEY);
+                    localStorage.removeItem("mn-scroll-top");
+                  } catch {
+                    /* ignore */
+                  }
+                  scrollRestoredRef.current = true;
+                  const el = scrollerRef.current;
+                  if (el) el.scrollTop = 0;
                   triggerRefresh({}, true);
                 }}
                 className="flex h-[2.15rem] shrink-0 items-center gap-1 border border-line bg-paper-raised px-3 text-[13px] disabled:opacity-50"
