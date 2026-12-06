@@ -111,10 +111,30 @@
    up short of the container — the intermittent bottom gap. With the
    container at height:100% (its parent is position:fixed inset:0),
    the app root's h-full fills the padded content box exactly and the
-   outer container no longer scrolls. */
+   outer container no longer scrolls.
+   Bottom padding cap (user report, 2026-12-06 23:28 JST): the SDK
+   pads this container with var(--bottom-padding) + safe-area inset
+   so app content clears the shell's bottom chrome, and the app root
+   fills that padded content box. On the user's iPhone the shell
+   reserves ≈254pt there (measured from the screenshot: on the
+   852pt-tall screen the app root ended ≈598pt from the top and the
+   remaining ≈254pt below the time-slot jump bar was blank paper —
+   the container's own padding box), apparently for bottom chrome
+   that is not visible in the space view. The only bottom chrome
+   actually overlaying the space is the Muse app tab bar, whose top
+   edge sits ≈75pt above the screen bottom, so the padding is capped
+   at the safe-area inset + 64px: the app (and the jump bar at its
+   bottom) then extends to just above the tab bar. Shells that
+   reserve less (desktop / audit: 0) are unaffected. The top padding
+   (--header-height ≈103pt on device) matches the native header and
+   is left as the SDK sets it. */
 .hatch-space-root[data-hatch-space-root] {
   height: 100%;
   min-height: 100%;
+  padding-bottom: min(
+    var(--hatch-space-bottom-padding, 0px),
+    calc(env(safe-area-inset-bottom, 0px) + 64px)
+  );
 }
 
 html,

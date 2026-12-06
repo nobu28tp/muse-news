@@ -1139,6 +1139,11 @@ export function App() {
   const articleSlotRef = useRef<Map<number, string>>(new Map());
   const activeSlotRef = useRef<string | null>(null);
   const [activeSlotKey, setActiveSlotKey] = useState<string | null>(null);
+  // Monotonic token for time-slot jumps: a jump re-asserts its landing
+  // position over the next two frames, and any newer scroll command
+  // (another jump, or a manual refresh returning to the top) bumps the
+  // token so a stale correction never fires.
+  const jumpSeqRef = useRef(0);
   // Restore runs once per entry into the list view (initial mount, and
   // again after returning from Settings, whose view replaces the list
   // element). It must NOT re-run on every briefing refetch — polling /
@@ -1244,6 +1249,7 @@ export function App() {
           }
           scrollRestoredRef.current = true;
           suppressScrollRestoreRef.current = false;
+          jumpSeqRef.current += 1;
           const el = scrollerRef.current;
           if (el) el.scrollTop = 0;
         }
@@ -1406,18 +1412,36 @@ export function App() {
   // Jump so the slot's newest article sits at the top of the viewport
   // (same anchor math as the scroll restore). The resulting scroll
   // event saves it as the reading position, like any manual scroll.
+  // The landing is re-asserted over the next two frames with fresh
+  // measurements (user report, 2026-12-06: on the iPhone the target
+  // article's headline ended up clipped at the top of the list, as if
+  // the scroll had overshot by ~20px — a late reflow, a viewport
+  // resize, or scroll momentum settling after the tap can shift the
+  // first measurement; re-measuring once layout settles lands the row
+  // exactly at the top). A newer scroll command cancels the pending
+  // correction via jumpSeqRef.
   const jumpToSlot = useCallback((slot: TimeSlot) => {
     const el = scrollerRef.current;
     if (!el) return;
-    const target = el.querySelector<HTMLElement>(`[data-article-id="${slot.articleId}"]`);
-    if (!target) return;
-    const scrollerRect = el.getBoundingClientRect();
-    const rect = target.getBoundingClientRect();
-    el.scrollTop = Math.max(0, el.scrollTop + (rect.top - scrollerRect.top));
+    const seq = ++jumpSeqRef.current;
+    const apply = () => {
+      const target = el.querySelector<HTMLElement>(`[data-article-id="${slot.articleId}"]`);
+      if (!target) return;
+      const scrollerRect = el.getBoundingClientRect();
+      const rect = target.getBoundingClientRect();
+      el.scrollTop = Math.max(0, el.scrollTop + (rect.top - scrollerRect.top));
+    };
+    apply();
     activeSlotRef.current = slot.key;
     setActiveSlotKey(slot.key);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (jumpSeqRef.current === seq && scrollerRef.current === el) apply();
+      });
+    });
   }, []);
   const jumpToTop = useCallback(() => {
+    jumpSeqRef.current += 1;
     const el = scrollerRef.current;
     if (!el) return;
     el.scrollTop = 0;
@@ -1498,6 +1522,7 @@ export function App() {
                     /* ignore */
                   }
                   scrollRestoredRef.current = true;
+                  jumpSeqRef.current += 1;
                   const el = scrollerRef.current;
                   if (el) el.scrollTop = 0;
                   triggerRefresh({}, true);
